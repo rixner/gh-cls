@@ -57,7 +57,7 @@ also needs `git` on your PATH (see [COLLECT.md](COLLECT.md)).
 settings and team management, used by `setup` and `staff`) and `delete_repo`
 (rolling back a repo `assign`/`template` created, e.g. when `template --force`
 overwrites one or a freshly generated repo comes out with the wrong
-visibility). Grant both up front so a command doesn't fail mid-semester on a
+visibility or missing a branch). Grant both up front so a command doesn't fail mid-semester on a
 403:
 ```sh
 gh auth refresh -s admin:org -s delete_repo
@@ -331,7 +331,8 @@ gh cls archive --all
   namespace** below), then generates each repo from that template concurrently. The
   template must be a template repository. `--mark-template` opts into marking it.
   Repos are private unless `-p/--public` is given, and only the template's default
-  branch is generated unless `-a/--all-branches` copies them all. The template
+  branch is generated unless `-a/--all-branches` copies them all; a new repo that
+  comes out missing one is deleted before anyone is given access. The template
   must be fully squashed (each branch a single commit); `-U/--allow-unsquashed`
   overrides that preflight and clones the history as-is.
   Grants on an existing repo follow that repo's freeze record, so re-running

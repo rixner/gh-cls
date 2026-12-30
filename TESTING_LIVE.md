@@ -88,8 +88,7 @@ reading even on a pass.
 
 It runs the full arc in-process against the real API: seed a source template →
 `setup` → `template` (default branch, then `--all-branches`) → `assign`
-(individual) → `freeze` → `thaw` → a group
-`assign` → a drop and `audit --revoke` → `archive`, asserting each step via the API and re-running each command to check
+(individual) → `freeze` → `thaw` → a group `assign --all-branches` → a drop and `audit --revoke` → `archive`, asserting each step via the API and re-running each command to check
 idempotency. It needs no config file on disk: it writes a throwaway one into a
 temp directory and points `GH_CLS_CONFIG` at it, so your real config is never
 touched. It uses unique per-run repo names and deletes everything it creates in
@@ -247,10 +246,11 @@ Run each step **with `--dry-run` first**, then for real.
    document.
 
 8. **Group assignment (optional)**: build a group template
-   (`gh cls template proj-template -S $ORG/hw1-src`), add a `group` assignment with
+   (`gh cls template proj-template -S $ORG/hw1-src --all-branches`), add a `group` assignment with
    `template: proj-template`, write a `groups.yml` (`alpha: [<STU>]`), and
-   `gh cls assign proj -r roster.csv --groups groups.yml --public`. Verify
-   `proj-alpha` is created with the group's members granted push.
+   `gh cls assign proj -r roster.csv --groups groups.yml --public --all-branches`.
+   Verify `proj-alpha` is created with every branch of `proj-template` and the
+   group's members granted push.
 
 9. **`gh cls archive --all -n`**, then **`gh cls archive --all`**: every `hw1-*`
    (and `proj-*`) student repo shows *archived* on GitHub, the templates do not,

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rixner/gh-cls/gh"
@@ -53,4 +54,30 @@ func waitRepoReady(ctx context.Context, c repoReady, sleep func(time.Duration), 
 		sleep(readyDelay)
 	}
 	return nil, fmt.Errorf("repository %s/%s did not become ready after generation (no populated default branch after %d attempts)", owner, repo, readyAttempts)
+}
+
+// waitBranches polls until owner/repo carries every named branch. waitRepoReady
+// vouches only for the default branch, which says nothing about the others.
+func waitBranches(ctx context.Context, c repoReady, sleep func(time.Duration), owner, repo string, branches []string) error {
+	missing := branches
+	for i := 0; i < readyAttempts && len(missing) > 0; i++ {
+		if i > 0 {
+			sleep(readyDelay)
+		}
+		var absent []string
+		for _, b := range missing {
+			ok, err := c.BranchExists(ctx, owner, repo, b)
+			if err != nil {
+				return fmt.Errorf("checking for branch %q on %s/%s: %w", b, owner, repo, err)
+			}
+			if !ok {
+				absent = append(absent, b)
+			}
+		}
+		missing = absent
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s/%s is missing template branches after generation (%d attempts): %s", owner, repo, readyAttempts, strings.Join(missing, ", "))
+	}
+	return nil
 }

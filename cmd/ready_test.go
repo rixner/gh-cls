@@ -89,3 +89,11 @@ func TestWaitRepoReadyLooksAfterWaiting(t *testing.T) {
 		t.Errorf("read the repo %d times, want once now that the wait comes first", f.getCalls)
 	}
 }
+
+func TestWaitBranchesSurfacesError(t *testing.T) {
+	f := &fakeReady{branchErr: errors.New("boom")}
+	err := waitBranches(context.Background(), f, func(time.Duration) {}, "org", "hw1-ada", []string{"part2"})
+	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "part2") {
+		t.Fatalf("a branch-check error should surface and name the branch, got %v", err)
+	}
+}

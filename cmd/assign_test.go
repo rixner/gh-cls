@@ -50,8 +50,9 @@ type fakeAssignClient struct {
 	unknownUsers   map[string]bool // usernames GitHub reports as non-existent
 	userErr        error           // a lookup failure (not a plain 404) from UserExists
 	hasIssues      bool
-	withholdBranch bool // simulate generation that never lands the default branch
-	forcePublic    bool // generation produces public repos regardless of the request
+	withheld       map[string]int // non-default branch -> checks that miss before it lands (-1: never)
+	withholdBranch bool           // simulate generation that never lands the default branch
+	forcePublic    bool           // generation produces public repos regardless of the request
 	exists         map[string]bool
 	frozen         map[string]freezeState // recorded freeze state per repo
 	// freezeAfterRead is merged into frozen once the record has been read, so a
@@ -133,7 +134,7 @@ func (f *fakeAssignClient) fake() *ghtest.Fake {
 	fk.ListBranchesWithCommitCountFunc = func(context.Context, string, string) ([]gh.BranchCount, error) {
 		return f.branches, nil
 	}
-	fk.GenerateFromTemplateFunc = func(_ context.Context, _, _, owner, name string, private, _ bool) error {
+	fk.GenerateFromTemplateFunc = func(_ context.Context, _, _, owner, name string, private, allBranches bool) error {
 		fk.Lock()
 		defer fk.Unlock()
 		f.exists[owner+"/"+name] = true
@@ -147,6 +148,13 @@ func (f *fakeAssignClient) fake() *ghtest.Fake {
 		// simulates a generation whose content never appears.
 		if !f.withholdBranch {
 			f.refs = append(f.refs, name+":refs/heads/main")
+		}
+		if allBranches {
+			for _, b := range f.branches {
+				if b.Name != "main" {
+					f.refs = append(f.refs, name+":refs/heads/"+b.Name)
+				}
+			}
 		}
 		return nil
 	}
@@ -271,6 +279,12 @@ func (f *fakeAssignClient) fake() *ghtest.Fake {
 		fk.Lock()
 		defer fk.Unlock()
 		f.checked = append(f.checked, "BranchExists:"+branch)
+		if n := f.withheld[branch]; n != 0 {
+			if n > 0 {
+				f.withheld[branch]--
+			}
+			return false, nil
+		}
 		return contains(f.refs, repo+":refs/heads/"+branch), nil
 	}
 	fk.CreatePRFunc = func(_ context.Context, _, repo, _, head, base, _ string) error {
@@ -1628,7 +1642,7 @@ func TestRunCostSeparatesCreationFromReassertion(t *testing.T) {
 	units := classUnits(100)
 	policy := config.Policy{Feedback: config.FeedbackPR, BranchProtection: true}
 
-	fresh := runCost(units, map[string]bool{}, "hw1", policy)
+	fresh := runCost(units, map[string]bool{}, "hw1", policy, 0)
 	if fresh.Content != 100*(newRepoContent+prFeedbackContent+rulesetContent) {
 		t.Errorf("a fresh class costs %d content requests, want %d", fresh.Content, 100*7)
 	}
@@ -1640,7 +1654,7 @@ func TestRunCostSeparatesCreationFromReassertion(t *testing.T) {
 	for _, u := range units {
 		all["hw1-"+u.Key] = true
 	}
-	again := runCost(units, all, "hw1", policy)
+	again := runCost(units, all, "hw1", policy, 0)
 	if again.Content != 0 {
 		t.Errorf("re-asserting an existing class costs %d content requests, want none", again.Content)
 	}
@@ -1656,7 +1670,7 @@ func TestRunCostCountsEveryMemberOfAGroup(t *testing.T) {
 	// A group repo grants each member separately, so a class of groups costs more
 	// access writes than its repo count suggests.
 	units := []unit.Unit{{Key: "g1", Members: []string{"a", "b", "c"}}}
-	c := runCost(units, map[string]bool{}, "proj", config.Policy{})
+	c := runCost(units, map[string]bool{}, "proj", config.Policy{}, 0)
 	if c.Access != unitAccess+3 {
 		t.Errorf("a three-person group costs %d access writes, want %d", c.Access, unitAccess+3)
 	}
@@ -1671,7 +1685,7 @@ func TestPlanStatesWhatTheRunWillCost(t *testing.T) {
 	}
 	policy := config.Policy{Feedback: config.FeedbackPR, BranchProtection: true}
 
-	printPlan(&buf, units, existing, "hw1", "RICE-COMP318-FALL26", "RICE-COMP318-FALL26/hw1-template", policy, false, runCost(units, existing, "hw1", policy))
+	printPlan(&buf, units, existing, "hw1", "RICE-COMP318-FALL26", "RICE-COMP318-FALL26/hw1-template", policy, false, runCost(units, existing, "hw1", policy, 0))
 	t.Logf("plan as the instructor sees it:\n%s", buf.String())
 
 	for _, want := range []string{"42 repos to create", "141 already there", "at least"} {
@@ -1688,7 +1702,7 @@ func TestPlanWarnsWhenARunMeetsAnHourlyLimit(t *testing.T) {
 		var buf bytes.Buffer
 		units := classUnits(n)
 		policy := config.Policy{Feedback: config.FeedbackPR, BranchProtection: true}
-		printPlan(&buf, units, map[string]bool{}, "hw1", "org", "org/hw1-template", policy, false, runCost(units, map[string]bool{}, "hw1", policy))
+		printPlan(&buf, units, map[string]bool{}, "hw1", "org", "org/hw1-template", policy, false, runCost(units, map[string]bool{}, "hw1", policy, 0))
 		return buf.String()
 	}
 
@@ -1774,4 +1788,98 @@ func TestGeneratedRepoIsNotAskedWhatItCannotHave(t *testing.T) {
 			t.Error("a repo that already existed must still be asked what it carries")
 		}
 	})
+}
+
+func TestAssignAllBranchesWaitsForEveryBranch(t *testing.T) {
+	// The extra branch lands after the default one: assign must keep looking
+	// rather than hand out, or roll back, a repo that is merely slow.
+	fake := newFakeAssign("admin")
+	fake.branches = []gh.BranchCount{{Name: "main", Commits: 1}, {Name: "part2", Commits: 1}}
+	fake.withheld = map[string]int{"part2": 2}
+	o := newAssignOpts(t, fake, assignRoster, "")
+	o.allBranches = true
+
+	var buf bytes.Buffer
+	if err := o.run(context.Background(), &buf, "hw1", config.Overrides{}); err != nil {
+		t.Fatalf("%v\n%s", err, buf.String())
+	}
+	if !contains(fake.checked, "BranchExists:part2") {
+		t.Error("the extra branch should be checked for")
+	}
+	if len(fake.deleted) != 0 || len(fake.collabs) != 3 {
+		t.Errorf("every repo should be kept and granted: deleted=%v collabs=%v", fake.deleted, fake.collabs)
+	}
+}
+
+func TestAssignAllBranchesRollsBackIncompleteRepo(t *testing.T) {
+	// Left in place, an incomplete repo would be skipped as existing by the next
+	// run, which would then grant the student access to it.
+	fake := newFakeAssign("admin")
+	fake.branches = []gh.BranchCount{{Name: "main", Commits: 1}, {Name: "part2", Commits: 1}}
+	fake.withheld = map[string]int{"part2": -1}
+	o := newAssignOpts(t, fake, assignRoster, "")
+	o.allBranches = true
+
+	var buf bytes.Buffer
+	if err := o.run(context.Background(), &buf, "hw1", config.Overrides{}); err == nil {
+		t.Fatal("a missing branch should fail the run")
+	}
+	if !strings.Contains(buf.String(), "part2") || !strings.Contains(buf.String(), "rolled back") {
+		t.Errorf("the report should name the branch and the rollback:\n%s", buf.String())
+	}
+	if len(fake.deleted) != 3 {
+		t.Errorf("incomplete repos should be deleted, got %v", fake.deleted)
+	}
+	if len(fake.collabs) != 0 {
+		t.Errorf("no access should be granted on an incomplete repo: %v", fake.collabs)
+	}
+}
+
+func TestAssignBranchCheckOnlyForNewReposWithAllBranches(t *testing.T) {
+	branches := []gh.BranchCount{{Name: "main", Commits: 1}, {Name: "part2", Commits: 1}}
+
+	t.Run("default branch only", func(t *testing.T) {
+		fake := newFakeAssign("admin")
+		fake.branches = branches
+		o := newAssignOpts(t, fake, assignRoster, "")
+		if err := o.run(context.Background(), &bytes.Buffer{}, "hw1", config.Overrides{}); err != nil {
+			t.Fatal(err)
+		}
+		if contains(fake.checked, "BranchExists:part2") {
+			t.Error("without --all-branches the extra branch is not expected")
+		}
+	})
+
+	t.Run("existing repos are never rolled back", func(t *testing.T) {
+		// A student may have deleted a branch; their repo must not be touched.
+		fake := newFakeAssign("admin")
+		fake.branches = branches
+		fake.withheld = map[string]int{"part2": -1}
+		for _, key := range []string{"ada", "alan", "grace"} {
+			fake.exists["cs101-spring26/hw1-"+key] = true
+		}
+		o := newAssignOpts(t, fake, assignRoster, "")
+		o.allBranches = true
+		var buf bytes.Buffer
+		err := o.run(context.Background(), &buf, "hw1", config.Overrides{})
+		if len(fake.generated) != 0 {
+			t.Fatalf("test setup: every repo should already exist, generated %v", fake.generated)
+		}
+		if err != nil {
+			t.Fatalf("%v\n%s", err, buf.String())
+		}
+		if len(fake.deleted) != 0 {
+			t.Errorf("an existing repo must never be deleted: %v", fake.deleted)
+		}
+	})
+}
+
+func TestRunCostCountsBranchChecks(t *testing.T) {
+	units := []unit.Unit{{Key: "ada", Members: []string{"ada"}}, {Key: "bob", Members: []string{"bob"}}}
+	existing := map[string]bool{"hw1-bob": true}
+	base := runCost(units, existing, "hw1", config.Policy{}, 0)
+	got := runCost(units, existing, "hw1", config.Policy{}, 2)
+	if got.Reads != base.Reads+2 {
+		t.Errorf("reads = %d, want %d: two branches on the one new repo", got.Reads, base.Reads+2)
+	}
 }

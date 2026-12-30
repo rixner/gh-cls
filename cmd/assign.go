@@ -230,8 +230,19 @@ func (o *assignOpts) run(ctx context.Context, out io.Writer, name string, ov con
 	}
 
 	// Preflight 3: template fully squashed (all branches), overridable with -U.
-	if err := o.checkSquashed(ctx, client, tmplOwner, tmplName); err != nil {
+	branches, err := o.checkSquashed(ctx, client, tmplOwner, tmplName)
+	if err != nil {
 		return err
+	}
+	// What --all-branches must copy into each repo beyond the default branch,
+	// which every new repo is already waited on for.
+	var extraBranches []string
+	if o.allBranches {
+		for _, b := range branches {
+			if b.Name != tmplRepo.DefaultBranch {
+				extraBranches = append(extraBranches, b.Name)
+			}
+		}
 	}
 
 	// Preflight 5: every roster username is a real GitHub account. A bogus handle
@@ -261,7 +272,7 @@ func (o *assignOpts) run(ctx context.Context, out io.Writer, name string, ov con
 	if err != nil {
 		return err
 	}
-	cost := runCost(units, existing, name, policy)
+	cost := runCost(units, existing, name, policy, len(extraBranches))
 
 	printPlan(out, units, existing, name, org, tmpl, policy, markTemplate, cost)
 
@@ -281,7 +292,7 @@ func (o *assignOpts) run(ctx context.Context, out io.Writer, name string, ov con
 	// have to interrupt it.
 	prog := newProgress(out, len(units), 7) // "created", "skipped", "FAILED"
 	results := runConcurrentProgress(ctx, o.g.concurrency, units, func(ctx context.Context, u unit.Unit) unitResult {
-		return o.provision(ctx, client, org, name, tmplOwner, tmplName, staffTeam, policy, frozen, u)
+		return o.provision(ctx, client, org, name, tmplOwner, tmplName, staffTeam, policy, frozen, extraBranches, u)
 	}, func(r unitResult) { prog.item(failedOr(r.err, r.status), r.repo) })
 
 	// Post-condition: a freeze that started while this run was granting would have
@@ -465,8 +476,9 @@ const (
 // runCost estimates the requests provisioning these units will make, so the plan
 // can state how long the run takes before it changes anything. It is an estimate
 // by construction (see the counts above); it exists to tell an instructor whether
-// this is a five-minute or a two-hour operation.
-func runCost(units []unit.Unit, existing map[string]bool, name string, policy config.Policy) gh.Cost {
+// this is a five-minute or a two-hour operation. extraBranches is how many
+// branches beyond the default each new repo is checked for.
+func runCost(units []unit.Unit, existing map[string]bool, name string, policy config.Policy, extraBranches int) gh.Cost {
 	var c gh.Cost
 	for _, u := range units {
 		c.Reads += unitReads
@@ -478,7 +490,7 @@ func runCost(units []unit.Unit, existing map[string]bool, name string, policy co
 			}
 			continue
 		}
-		c.Reads += newRepoReads
+		c.Reads += newRepoReads + extraBranches
 		c.Content += newRepoContent
 		switch policy.Feedback {
 		case config.FeedbackPR:
@@ -613,11 +625,12 @@ func planExtras(policy config.Policy) string {
 
 // checkSquashed verifies every branch of the template has exactly one commit,
 // aborting with a per-branch breakdown unless --allow-unsquashed is set, so a
-// template carrying development history never leaks it into student repos.
-func (o *assignOpts) checkSquashed(ctx context.Context, client assignClient, tmplOwner, tmplName string) error {
+// template carrying development history never leaks it into student repos. It
+// returns the branches it inspected.
+func (o *assignOpts) checkSquashed(ctx context.Context, client assignClient, tmplOwner, tmplName string) ([]gh.BranchCount, error) {
 	branches, err := client.ListBranchesWithCommitCount(ctx, tmplOwner, tmplName)
 	if err != nil {
-		return fmt.Errorf("inspecting template branches: %w", err)
+		return nil, fmt.Errorf("inspecting template branches: %w", err)
 	}
 	unsquashed := false
 	for _, b := range branches {
@@ -626,7 +639,7 @@ func (o *assignOpts) checkSquashed(ctx context.Context, client assignClient, tmp
 		}
 	}
 	if !unsquashed || o.allowUnsquashed {
-		return nil
+		return branches, nil
 	}
 
 	var sb strings.Builder
@@ -639,7 +652,7 @@ func (o *assignOpts) checkSquashed(ctx context.Context, client assignClient, tmp
 		fmt.Fprintf(&sb, "  %-20s %d commit(s)  %s\n", b.Name, b.Commits, state)
 	}
 	fmt.Fprintf(&sb, "Aborting. Rebuild it squashed with `gh cls template`, or pass --allow-unsquashed (-U) to proceed anyway.")
-	return errors.New(sb.String())
+	return nil, errors.New(sb.String())
 }
 
 // checkRosterUsers verifies every unit member is a real GitHub account before any
@@ -694,7 +707,7 @@ func checkRosterUsers(ctx context.Context, client assignClient, concurrency int,
 // Branch protection is applied once, when the repo is first created; the
 // feedback artifact is reconciled on every run so a partial failure is repaired
 // on re-run without reopening a closed PR or issue.
-func (o *assignOpts) provision(ctx context.Context, client assignClient, org, name, tmplOwner, tmplName, staffTeam string, policy config.Policy, frozen map[string]freezeState, u unit.Unit) unitResult {
+func (o *assignOpts) provision(ctx context.Context, client assignClient, org, name, tmplOwner, tmplName, staffTeam string, policy config.Policy, frozen map[string]freezeState, extraBranches []string, u unit.Unit) unitResult {
 	repo := name + "-" + u.Key
 	res := unitResult{repo: repo}
 
@@ -736,6 +749,21 @@ func (o *assignOpts) provision(ctx context.Context, client assignClient, org, na
 		}
 		res.err = err
 		return res
+	}
+
+	// With --all-branches, confirm the other branches landed too. A repo short of
+	// one is rolled back rather than left: a re-run would find it existing, skip
+	// it, and grant access to it still incomplete. No access has been granted yet,
+	// so it holds no student work.
+	if res.status == "created" {
+		if err := waitBranches(ctx, client, o.sleep, org, repo, extraBranches); err != nil {
+			if delErr := client.DeleteRepo(ctx, org, repo); delErr != nil {
+				res.err = fmt.Errorf("%w; additionally, rolling back the incomplete repo failed; delete %s/%s manually before re-running: %v", err, org, repo, delErr)
+				return res
+			}
+			res.err = fmt.Errorf("%w (rolled back the just-created repo; re-run to try again)", err)
+			return res
+		}
 	}
 
 	// Feedback is set up before grants and branch protection: on a freshly created

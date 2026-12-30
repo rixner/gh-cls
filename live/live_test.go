@@ -169,6 +169,8 @@ func TestLive(t *testing.T) {
 	mustRunCLI(t, ctx, "assign", "-r", rosterInd, "-p", "--feedback", "issue", name)
 	repo := name + "-" + student1
 	assertRepoExists(t, ctx, client, org, repo)
+	// The template has carried part2 since step 2b, but without -a it stays there.
+	assertBranch(t, ctx, client, org, repo, "part2", false)
 	studentIsCollaborator := assertPushGranted(t, ctx, client, org, repo, student1)
 	out = mustRunCLI(t, ctx, "assign", "-r", rosterInd, "-p", "--feedback", "issue", name)
 	if !strings.Contains(out, "1 skipped") {
@@ -357,7 +359,7 @@ func TestLive(t *testing.T) {
 
 	// 6. group flow: exercises the groups resolution and multi-member grants. The
 	// source is already a template repository by now, so no --mark-source is needed.
-	mustRunCLI(t, ctx, "template", grp+"-template", "-S", org+"/"+srcName)
+	mustRunCLI(t, ctx, "template", grp+"-template", "-S", org+"/"+srcName, "-a")
 	assertTemplate(t, ctx, client, org, grp+"-template")
 	rosterGrp := filepath.Join(dir, "roster-group.csv")
 	groupsPath := filepath.Join(dir, "groups.yml")
@@ -367,9 +369,11 @@ func TestLive(t *testing.T) {
 	}
 	writeRoster(t, rosterGrp, members...)
 	writeGroups(t, groupsPath, "alpha", members)
-	mustRunCLI(t, ctx, "assign", "-r", rosterGrp, "-g", groupsPath, "-p", grp)
+	mustRunCLI(t, ctx, "assign", "-r", rosterGrp, "-g", groupsPath, "-p", "-a", grp)
 	grpRepo := grp + "-alpha"
 	assertRepoExists(t, ctx, client, org, grpRepo)
+	// -a carries the part2 branch seeded in step 2b through to the student repo.
+	assertBranch(t, ctx, client, org, grpRepo, "part2", true)
 	// The group assignment uses pr feedback: assert the feedback PR actually
 	// opened. GitHub refuses a PR whose branches share no common ancestor, so the
 	// base cannot be a detached orphan; assign rebases the default branch onto an
@@ -455,7 +459,8 @@ func TestLive(t *testing.T) {
 	// 7c. retract: the individual assignment was handed out wrong. The student
 	// loses access, the repo moves to its dated backup name, the old name reads
 	// as free (GitHub redirects it, which must not count as the repo), and assign
-	// then creates a fresh repo there.
+	// then creates a fresh repo there. That run uses pr feedback, covering it
+	// without -a (the group assignment covers it with).
 	out = mustRunCLI(t, ctx, "retract", name)
 	if !strings.Contains(out, "retracted 1 repo(s), 0 failed") {
 		t.Errorf("retract should retract the one student repo, got:\n%s", out)
@@ -470,11 +475,13 @@ func TestLive(t *testing.T) {
 	} else if ok {
 		t.Errorf("%s/%s should read as free after retract, but a repository answers to it", org, repo)
 	}
-	out = mustRunCLI(t, ctx, "assign", "-r", rosterInd, "-p", "--feedback", "issue", name)
+	out = mustRunCLI(t, ctx, "assign", "-r", rosterInd, "-p", "--feedback", "pr", name)
 	if !strings.Contains(out, "1 created") {
 		t.Errorf("assign after retract should create a fresh repo (want '1 created'), got:\n%s", out)
 	}
 	assertRepoExists(t, ctx, client, org, repo)
+	assertFeedbackPROpen(t, ctx, client, org, repo)
+	assertFeedbackBranchEmptyRoot(t, rc, org, repo)
 	assertPushGranted(t, ctx, client, org, repo, student1)
 
 	// 8. archive: the end of the semester. Every repo of both assignments is
