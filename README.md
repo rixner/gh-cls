@@ -241,6 +241,7 @@ gh cls staff --tas tas.csv --prune     # also remove members not in the file
 
 # 2. Optional: build a squashed, single-commit template repo from a source.
 gh cls template hw1-template --source cs101-staff/hw1-dev
+gh cls template hw1-template --source cs101-staff/hw1-dev --all-branches  # every branch
 
 # 3. Create one repo per student (or group) from the assignment's template repo.
 gh cls assign hw1 --roster roster.csv
@@ -318,6 +319,11 @@ gh cls archive --all
   source must already be a template repository. `--mark-source` opts into
   marking it rather than failing; `-F` overwrites an existing `<repo>`. A bare
   `<repo>` is created in the org; `--source` is always `owner/name`.
+  Only the source's default branch is copied unless `-a/--all-branches` copies
+  them all, each as its own single commit; the command verifies every branch
+  arrived. Pass `-a` to `assign` too, or student repos get only the default
+  branch. GitHub gives the branches of a generated repo unrelated histories, so
+  they cannot be merged into one another or compared in a pull request.
 - **assign** runs preflight checks (type/inputs; the assignment's template repo
   exists and is a template repository; all-branches single-commit; roster/groups
   consistency; every roster username is a real GitHub account; no student or

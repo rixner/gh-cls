@@ -84,7 +84,7 @@ func TestLocalFlagMatrix(t *testing.T) {
 	cases := map[string]map[string]string{
 		"setup":    {"n": "dry-run"},
 		"staff":    {"n": "dry-run"},
-		"template": {"S": "source", "F": "force", "n": "dry-run"},
+		"template": {"S": "source", "a": "all-branches", "F": "force", "n": "dry-run"},
 		"assign":   {"r": "roster", "g": "groups", "p": "public", "b": "branch-protection", "a": "all-branches", "U": "allow-unsquashed", "n": "dry-run"},
 		"freeze":   {"n": "dry-run"},
 		"thaw":     {"r": "roster", "g": "groups", "n": "dry-run"},

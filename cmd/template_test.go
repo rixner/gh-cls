@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,8 +14,9 @@ import (
 
 // generateCall records one GenerateFromTemplate invocation.
 type generateCall struct {
-	tmpl, dst string
-	private   bool
+	tmpl, dst   string
+	private     bool
+	allBranches bool
 }
 
 // fakeTemplateState configures a ghtest.Fake for template tests, keyed by
@@ -25,6 +27,11 @@ type fakeTemplateState struct {
 	markWontTake bool            // SetRepoTemplate "succeeds" but the is_template flag never sticks
 	noContent    map[string]bool // "owner/name" repos whose branches do not resolve (empty repo)
 	forcePublic  bool            // generation produces a public repo regardless of the request
+
+	// branchLists scripts successive ListBranchesWithCommitCount answers per
+	// "owner/name"; the last one repeats.
+	branchLists map[string][][]gh.BranchCount
+	branchErr   map[string]error
 
 	generated []generateCall
 	deleted   []string
@@ -46,13 +53,13 @@ func (s *fakeTemplateState) fake() *ghtest.Fake {
 		}
 		return nil
 	}
-	fk.GenerateFromTemplateFunc = func(_ context.Context, tmplOwner, tmplRepo, owner, name string, private, _ bool) error {
+	fk.GenerateFromTemplateFunc = func(_ context.Context, tmplOwner, tmplRepo, owner, name string, private, allBranches bool) error {
 		if s.repos == nil {
 			s.repos = map[string]*gh.Repo{}
 		}
 		key := owner + "/" + name
 		s.repos[key] = &gh.Repo{Name: name, Private: private && !s.forcePublic, DefaultBranch: "main"}
-		s.generated = append(s.generated, generateCall{tmpl: tmplOwner + "/" + tmplRepo, dst: key, private: private})
+		s.generated = append(s.generated, generateCall{tmpl: tmplOwner + "/" + tmplRepo, dst: key, private: private, allBranches: allBranches})
 		return nil
 	}
 	fk.BranchExistsFunc = func(_ context.Context, owner, name, branch string) (bool, error) {
@@ -62,6 +69,20 @@ func (s *fakeTemplateState) fake() *ghtest.Fake {
 		}
 		r, ok := s.repos[key]
 		return ok && r.DefaultBranch == branch, nil
+	}
+	fk.ListBranchesWithCommitCountFunc = func(_ context.Context, owner, name string) ([]gh.BranchCount, error) {
+		key := owner + "/" + name
+		if err := s.branchErr[key]; err != nil {
+			return nil, err
+		}
+		lists := s.branchLists[key]
+		if len(lists) == 0 {
+			return nil, nil
+		}
+		if len(lists) > 1 {
+			s.branchLists[key] = lists[1:]
+		}
+		return lists[0], nil
 	}
 	fk.DeleteRepoFunc = func(_ context.Context, org, name string) error {
 		s.deleted = append(s.deleted, org+"/"+name)
@@ -112,6 +133,9 @@ func TestTemplateGeneratesFromSource(t *testing.T) {
 	}
 	if !g.private {
 		t.Error("template should be generated private")
+	}
+	if g.allBranches {
+		t.Error("only the default branch should be generated without --all-branches")
 	}
 	// The source is already a template; only the new output repo gets marked.
 	if contains(state.templated, "cs101-templates/hw1-starter") {
@@ -381,5 +405,109 @@ func TestTemplateRollsBackWhenMarkFails(t *testing.T) {
 	}
 	if _, ok := state.repos["cs101-spring26/hw1-template"]; ok {
 		t.Error("no broken template repo should remain after rollback")
+	}
+}
+
+const (
+	branchSrc = "cs101-templates/hw1-starter"
+	branchDst = "cs101-spring26/hw1-template"
+)
+
+// allBranchesState is a source with two multi-commit branches, whose generated
+// repo answers successive branch listings with dst.
+func allBranchesState(dst ...[]gh.BranchCount) *fakeTemplateState {
+	return &fakeTemplateState{
+		role:  "admin",
+		repos: withSource(),
+		branchLists: map[string][][]gh.BranchCount{
+			branchSrc: {{{Name: "main", Commits: 12}, {Name: "part2", Commits: 7}}},
+			branchDst: dst,
+		},
+	}
+}
+
+func TestTemplateAllBranches(t *testing.T) {
+	// The second branch lands only after the default one: the command must wait
+	// for it rather than mark a partial template usable.
+	state := allBranchesState(
+		[]gh.BranchCount{{Name: "main", Commits: 1}},
+		[]gh.BranchCount{{Name: "main", Commits: 1}, {Name: "part2", Commits: 1}},
+	)
+	o := newTemplateOpts(t, state, branchSrc, false, false)
+	o.allBranches = true
+
+	var buf bytes.Buffer
+	if err := o.run(context.Background(), &buf, "hw1-template"); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.generated) != 1 || !state.generated[0].allBranches {
+		t.Errorf("generation should request all branches: %+v", state.generated)
+	}
+	if !contains(state.templated, branchDst) {
+		t.Errorf("the output repo should be marked a template: %v", state.templated)
+	}
+	if !strings.Contains(buf.String(), "main, part2") {
+		t.Errorf("output should name the branches copied: %s", buf.String())
+	}
+}
+
+func TestTemplateAllBranchesRollsBack(t *testing.T) {
+	cases := map[string]struct {
+		dst  []gh.BranchCount
+		want string
+	}{
+		"missing branch": {[]gh.BranchCount{{Name: "main", Commits: 1}}, "missing source branches"},
+		"kept history":   {[]gh.BranchCount{{Name: "main", Commits: 1}, {Name: "part2", Commits: 7}}, "7 commits"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			state := allBranchesState(tc.dst)
+			o := newTemplateOpts(t, state, branchSrc, false, false)
+			o.allBranches = true
+
+			err := o.run(context.Background(), &bytes.Buffer{}, "hw1-template")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "part2") {
+				t.Fatalf("want an error naming part2 and %q, got %v", tc.want, err)
+			}
+			if !contains(state.deleted, branchDst) {
+				t.Errorf("the bad template should be rolled back, deleted = %v", state.deleted)
+			}
+			if contains(state.templated, branchDst) {
+				t.Error("a bad template must never be marked usable")
+			}
+		})
+	}
+}
+
+func TestTemplateAllBranchesListFailureChangesNothing(t *testing.T) {
+	// Failing to read the source's branches must abort before --force deletes the
+	// existing template or --mark-source touches the source.
+	state := allBranchesState()
+	state.repos[branchSrc].IsTemplate = false
+	state.repos[branchDst] = &gh.Repo{Name: "hw1-template"}
+	state.branchErr = map[string]error{branchSrc: errors.New("boom")}
+	o := newTemplateOpts(t, state, branchSrc, true /*force*/, false)
+	o.allBranches = true
+	o.markSource = true
+
+	err := o.run(context.Background(), &bytes.Buffer{}, "hw1-template")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("the listing error should surface, got %v", err)
+	}
+	if len(state.deleted) != 0 || len(state.templated) != 0 || len(state.generated) != 0 {
+		t.Errorf("nothing should change: deleted=%v templated=%v generated=%v", state.deleted, state.templated, state.generated)
+	}
+}
+
+func TestTemplateDryRunAllBranches(t *testing.T) {
+	o := newTemplateOpts(t, allBranchesState(), branchSrc, false, true)
+	o.allBranches = true
+
+	var buf bytes.Buffer
+	if err := o.run(context.Background(), &buf, "hw1-template"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "every branch of "+branchSrc) {
+		t.Errorf("dry-run should say every branch is copied: %s", buf.String())
 	}
 }

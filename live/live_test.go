@@ -112,7 +112,9 @@ func TestLive(t *testing.T) {
 	// 0. Seed a source template with content: a repo with at least one commit for
 	// `template` to generate from. Created with auto_init via the raw client so it
 	// has a README commit (CreateOrgRepo deliberately makes empty repos).
+	// A second commit gives the default branch history to squash.
 	seedSource(t, rc, org, srcName)
+	seedCommit(t, rc, org, srcName, assertRepoExists(t, ctx, client, org, srcName).DefaultBranch, "starter")
 
 	// 1. setup: harden the org, then verify, then prove idempotency.
 	mustRunCLI(t, ctx, "setup")
@@ -135,6 +137,12 @@ func TestLive(t *testing.T) {
 	}
 	mustRunCLI(t, ctx, "template", name+"-template", "-S", org+"/"+srcName, "-F")
 	assertTemplate(t, ctx, client, org, name+"-template")
+
+	// 2b. template --all-branches: every source branch arrives, squashed.
+	seedBranch(t, ctx, client, rc, org, srcName, "part2")
+	mustRunCLI(t, ctx, "template", name+"-template", "-S", org+"/"+srcName, "-F", "--all-branches")
+	assertTemplate(t, ctx, client, org, name+"-template")
+	assertBranch(t, ctx, client, org, name+"-template", "part2", true)
 
 	// 3. assign (individual): create the student repo, verify the push grant,
 	// then prove idempotency (existing repo skipped).
@@ -532,6 +540,38 @@ func seedSource(t *testing.T, rc *api.RESTClient, org, name string) {
 	}
 }
 
+// seedBranch adds a branch to a seeded source repo, with a commit of its own on
+// top of the default branch so that there is history to squash.
+func seedBranch(t *testing.T, ctx context.Context, client gh.Client, rc *api.RESTClient, org, name, branch string) {
+	t.Helper()
+	r := assertRepoExists(t, ctx, client, org, name)
+	tip, err := client.GetRef(ctx, org, name, "heads/"+r.DefaultBranch)
+	if err != nil {
+		t.Fatalf("reading the tip of %s/%s: %v", org, name, err)
+	}
+	if err := client.CreateRef(ctx, org, name, "refs/heads/"+branch, tip); err != nil {
+		t.Fatalf("creating branch %s of %s/%s: %v", branch, org, name, err)
+	}
+	seedCommit(t, rc, org, name, branch, branch)
+}
+
+// seedCommit adds a commit to a branch of a seeded source repo: a new file named
+// after file.
+func seedCommit(t *testing.T, rc *api.RESTClient, org, name, branch, file string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"message": "Add " + file,
+		"content": []byte(file + "\n"), // encoding/json base64-encodes bytes, as the API wants
+		"branch":  branch,
+	})
+	if err != nil {
+		t.Fatalf("encoding seed commit for branch %s: %v", branch, err)
+	}
+	if err := rc.Put(fmt.Sprintf("repos/%s/%s/contents/%s.txt", org, name, file), bytes.NewReader(payload), nil); err != nil {
+		t.Fatalf("committing to branch %s of %s/%s: %v", branch, org, name, err)
+	}
+}
+
 // writeConfig writes the course config the run needs: the org plus one
 // individual and one group assignment, each pointing at the seeded source.
 func writeConfig(t *testing.T, path, org, indName, grpName string) {
@@ -678,6 +718,17 @@ func assertTemplate(t *testing.T, ctx context.Context, client gh.Client, org, de
 		if b.Commits != 1 {
 			t.Errorf("branch %s of %s has %d commits, want 1 (not squashed)", b.Name, derived, b.Commits)
 		}
+	}
+}
+
+func assertBranch(t *testing.T, ctx context.Context, client gh.Client, org, repo, branch string, want bool) {
+	t.Helper()
+	got, err := client.BranchExists(ctx, org, repo, branch)
+	if err != nil {
+		t.Fatalf("checking for branch %s of %s/%s: %v", branch, org, repo, err)
+	}
+	if got != want {
+		t.Errorf("branch %s on %s/%s: exists = %v, want %v", branch, org, repo, got, want)
 	}
 }
 

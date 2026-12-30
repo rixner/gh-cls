@@ -18,18 +18,20 @@ type templateClient interface {
 	SetRepoTemplate(ctx context.Context, owner, name string) error
 	GenerateFromTemplate(ctx context.Context, tmplOwner, tmplRepo, owner, name string, private, includeAllBranches bool) error
 	BranchExists(ctx context.Context, owner, repo, branch string) (bool, error)
+	ListBranchesWithCommitCount(ctx context.Context, owner, repo string) ([]gh.BranchCount, error)
 	DeleteRepo(ctx context.Context, org, name string) error
 }
 
 // templateOpts carries the resolved flags and dependencies for `gh cls template`.
 type templateOpts struct {
-	g          *globalOpts
-	source     string
-	markSource bool
-	force      bool
-	dryRun     bool
-	newClient  func(context.Context) (templateClient, error)
-	sleep      func(time.Duration)
+	g           *globalOpts
+	source      string
+	allBranches bool
+	markSource  bool
+	force       bool
+	dryRun      bool
+	newClient   func(context.Context) (templateClient, error)
+	sleep       func(time.Duration)
 }
 
 func newTemplateCmd(g *globalOpts) *cobra.Command {
@@ -46,17 +48,24 @@ the source's history, and mark it a template repository so assign can generate
 student repos from it. A bare <repo> is created in the configured org; pass
 owner/name to create it elsewhere.
 
+Only the source's default branch is copied unless -a/--all-branches is given,
+which copies every branch, each as its own single commit. The branches of a
+generated repo have unrelated histories, so they cannot be merged into one
+another. Pass -a to assign as well, or student repos get only the default branch.
+
 This is an optional helper: assign clones whatever template an assignment names,
 so any existing template repository works just as well. Generation runs purely
 against the GitHub API: no local clone, no git binary, no separate credentials.`,
-		Example: "  gh cls template hw1-template --source cs101-staff/hw1-dev",
-		Args:    cobra.ExactArgs(1),
+		Example: "  gh cls template hw1-template --source cs101-staff/hw1-dev\n" +
+			"  gh cls template hw1-template --source cs101-staff/hw1-dev --all-branches",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return o.run(cmd.Context(), cmd.OutOrStdout(), args[0])
 		},
 	}
 	f := cmd.Flags()
 	f.StringVarP(&o.source, "source", "S", "", "source repo to squash (owner/name, required)")
+	f.BoolVarP(&o.allBranches, "all-branches", "a", false, "include all source branches (default: default branch only)")
 	f.BoolVar(&o.markSource, "mark-source", false, "mark the source a template repository if it is not already")
 	f.BoolVarP(&o.force, "force", "F", false, "overwrite <repo> if it already exists")
 	f.BoolVarP(&o.dryRun, "dry-run", "n", false, "describe what would be created without doing it")
@@ -95,7 +104,11 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 		if o.markSource {
 			fmt.Fprintf(out, "  - mark %s a template repository if it is not already\n", source)
 		}
-		fmt.Fprintf(out, "  - generate a private %s from %s as a single commit (no source history)\n", dst, source)
+		if o.allBranches {
+			fmt.Fprintf(out, "  - generate a private %s from every branch of %s, each as a single commit (no source history)\n", dst, source)
+		} else {
+			fmt.Fprintf(out, "  - generate a private %s from %s as a single commit (no source history)\n", dst, source)
+		}
 		fmt.Fprintf(out, "  - mark %s a template repository\n", dst)
 		return nil
 	}
@@ -130,6 +143,18 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 		return fmt.Errorf("source %s has no commits on its default branch %q; add a commit first", source, branch)
 	}
 
+	// Record what --all-branches must copy, so the result can be checked against it.
+	var branches []string
+	if o.allBranches {
+		srcBranches, err := client.ListBranchesWithCommitCount(ctx, srcOwner, srcName)
+		if err != nil {
+			return fmt.Errorf("listing branches of source %s: %w", source, err)
+		}
+		for _, b := range srcBranches {
+			branches = append(branches, b.Name)
+		}
+	}
+
 	// Generating from a repo requires it to be a template repository. We never
 	// silently flip someone's source repo: it is a checked pre-condition, opted
 	// into with --mark-source.
@@ -156,8 +181,9 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 	}
 
 	// Template generation copies the source's files as a single fresh commit on
-	// its default branch, exposing none of the source's history.
-	if err := client.GenerateFromTemplate(ctx, srcOwner, srcName, dstOwner, dstName, true, false); err != nil {
+	// its default branch (on every branch with --all-branches), exposing none of
+	// the source's history.
+	if err := client.GenerateFromTemplate(ctx, srcOwner, srcName, dstOwner, dstName, true, o.allBranches); err != nil {
 		if deletedExisting {
 			// The previous repo was already deleted for --force and could not be
 			// rebuilt: there is now no template at all. Say so loudly.
@@ -168,13 +194,17 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 
 	// From here the new repo exists. If finishing it fails, it is unusable (empty,
 	// or not actually a template), so roll it back rather than leave a broken one.
-	if err := o.finishTemplate(ctx, client, dstOwner, dstName); err != nil {
+	if err := o.finishTemplate(ctx, client, dstOwner, dstName, branches); err != nil {
 		if delErr := client.DeleteRepo(ctx, dstOwner, dstName); delErr != nil {
 			return fmt.Errorf("%w; additionally, rolling back %s failed; delete it manually before retrying: %v", err, dst, delErr)
 		}
 		return fmt.Errorf("%w (rolled back %s; re-run to try again)", err, dst)
 	}
 
+	if o.allBranches {
+		fmt.Fprintf(out, "Created %s: %d branch(es) generated from %s, a single commit each (%s), marked a template repository.\n", dst, len(branches), source, strings.Join(branches, ", "))
+		return nil
+	}
 	fmt.Fprintf(out, "Created %s: single commit generated from %s, marked a template repository.\n", dst, source)
 	return nil
 }
@@ -183,11 +213,18 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 // template, and verifies that flag actually took. Each step is a post-condition
 // assign depends on: it generates student repos from this template, which only
 // works if the template has content and is itself marked a template repository.
-func (o *templateOpts) finishTemplate(ctx context.Context, client templateClient, owner, name string) error {
+// branches names the source branches the repo must carry beyond a populated
+// default branch; it is empty unless --all-branches was given.
+func (o *templateOpts) finishTemplate(ctx context.Context, client templateClient, owner, name string, branches []string) error {
 	// Generation is asynchronous: wait until the repo's default branch lands so
 	// the template is not marked usable while still empty.
 	if _, err := waitRepoReady(ctx, client, o.sleep, owner, name); err != nil {
 		return err
+	}
+	if len(branches) > 0 {
+		if err := o.waitBranches(ctx, client, owner, name, branches); err != nil {
+			return err
+		}
 	}
 	if err := client.SetRepoTemplate(ctx, owner, name); err != nil {
 		return fmt.Errorf("marking %s/%s a template: %w", owner, name, err)
@@ -206,4 +243,40 @@ func (o *templateOpts) finishTemplate(ctx context.Context, client templateClient
 		return fmt.Errorf("%s/%s was not marked a template repository (the change did not take effect)", owner, name)
 	}
 	return nil
+}
+
+// waitBranches polls until owner/name carries every branch in want, then verifies
+// each is a single commit. The default branch landing says nothing about the
+// others, and a branch that kept its history would expose the source's.
+func (o *templateOpts) waitBranches(ctx context.Context, client templateClient, owner, name string, want []string) error {
+	var missing []string
+	for i := 0; i < readyAttempts; i++ {
+		if i > 0 {
+			o.sleep(readyDelay)
+		}
+		got, err := client.ListBranchesWithCommitCount(ctx, owner, name)
+		if err != nil {
+			return fmt.Errorf("verifying branches of %s/%s: %w", owner, name, err)
+		}
+		landed := make(map[string]bool, len(got))
+		for _, b := range got {
+			landed[b.Name] = true
+		}
+		missing = nil
+		for _, b := range want {
+			if !landed[b] {
+				missing = append(missing, b)
+			}
+		}
+		if len(missing) > 0 {
+			continue
+		}
+		for _, b := range got {
+			if b.Commits != 1 {
+				return fmt.Errorf("branch %q of %s/%s was generated with %d commits, want a single commit (it would expose the source's history)", b.Name, owner, name, b.Commits)
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("%s/%s is missing source branches after generation (%d attempts): %s", owner, name, readyAttempts, strings.Join(missing, ", "))
 }

@@ -87,7 +87,8 @@ is the only measurement of that latency the suite produces, so it is worth
 reading even on a pass.
 
 It runs the full arc in-process against the real API: seed a source template →
-`setup` → `template` → `assign` (individual) → `freeze` → `thaw` → a group
+`setup` → `template` (default branch, then `--all-branches`) → `assign`
+(individual) → `freeze` → `thaw` → a group
 `assign` → a drop and `audit --revoke` → `archive`, asserting each step via the API and re-running each command to check
 idempotency. It needs no config file on disk: it writes a throwaway one into a
 temp directory and points `GH_CLS_CONFIG` at it, so your real config is never
@@ -168,7 +169,9 @@ Run each step **with `--dry-run` first**, then for real.
    single commit on its default branch. `--mark-source` flags the source `hw1-src`
    a template repository (the pre-req to generate from it); without the flag the
    command fails telling you to set it. Re-run without `-F` → it should error that
-   `hw1-template` already exists; with `-F` → it recreates it.
+   `hw1-template` already exists; with `-F` → it recreates it. Add a second branch
+   to `hw1-src` and re-run with `-F --all-branches` → `hw1-template` has both
+   branches, each a single commit.
 
 4. **Add the assignment to the config** so `assign` can resolve it (`assign`
    errors with *"assignment not found in config"* otherwise). Its `template` is the
