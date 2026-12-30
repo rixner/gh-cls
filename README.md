@@ -334,7 +334,8 @@ gh cls archive --all
   branch is generated unless `-a/--all-branches` copies them all; a new repo that
   comes out missing one is deleted before anyone is given access. The template
   must be fully squashed (each branch a single commit); `-U/--allow-unsquashed`
-  overrides that preflight and clones the history as-is.
+  overrides that preflight. GitHub still generates each branch of a student repo
+  as a single commit, so the template's history does not reach students.
   Grants on an existing repo follow that repo's freeze record, so re-running
   assign after a deadline (to add a late student, say) re-asserts read on the
   frozen repos instead of handing write back to the class.

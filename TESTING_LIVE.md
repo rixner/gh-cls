@@ -88,7 +88,7 @@ reading even on a pass.
 
 It runs the full arc in-process against the real API: seed a source template →
 `setup` → `template` (default branch, then `--all-branches`) → `assign`
-(individual) → `freeze` → `thaw` → a group `assign --all-branches` → a drop and `audit --revoke` → `archive`, asserting each step via the API and re-running each command to check
+(individual) → `freeze` → `thaw` → a group `assign --all-branches` → `assign --allow-unsquashed` → a drop and `audit --revoke` → `archive`, asserting each step via the API and re-running each command to check
 idempotency. It needs no config file on disk: it writes a throwaway one into a
 temp directory and points `GH_CLS_CONFIG` at it, so your real config is never
 touched. It uses unique per-run repo names and deletes everything it creates in

@@ -74,6 +74,7 @@ func TestLive(t *testing.T) {
 	ts := time.Now().UTC().Format("20060102t150405")
 	name := "ghclslive" + ts   // individual assignment
 	grp := "ghclslivegrp" + ts // group assignment
+	uns := "ghclsliveuns" + ts // individual assignment cloning the unsquashed source
 	srcName := "ghclssrc" + ts // source template to generate from
 
 	// Tear everything down even on failure or panic. Registered before any repo
@@ -81,7 +82,7 @@ func TestLive(t *testing.T) {
 	t.Cleanup(func() {
 		cctx := context.Background()
 		// name+"_" holds the backups retract renames the individual repo to.
-		for _, prefix := range []string{name + "-", name + "_", grp + "-"} {
+		for _, prefix := range []string{name + "-", name + "_", grp + "-", uns + "-"} {
 			repos, err := client.ListOrgReposByPrefix(cctx, org, prefix)
 			if err != nil {
 				t.Logf("cleanup: listing %s* in %s: %v", prefix, org, err)
@@ -107,7 +108,7 @@ func TestLive(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "gh-cls-test.yml")
 	t.Setenv("GH_CLS_CONFIG", cfgPath)
-	writeConfig(t, cfgPath, org, name, grp)
+	writeConfig(t, cfgPath, org, name, grp, uns, srcName)
 
 	// 0. Seed a source template with content: a repo with at least one commit for
 	// `template` to generate from. Created with auto_init via the raw client so it
@@ -396,6 +397,23 @@ func TestLive(t *testing.T) {
 			"multi-member grant path is not exercised; set GH_CLS_STUDENT2 to cover it.", grpRepo)
 	}
 
+	// 6b. assign -U: this assignment clones the source itself, whose branches carry
+	// history. Without -U that aborts before creating anything; with it the run
+	// proceeds, and GitHub still generates every branch as a single commit, as the
+	// README says. Feedback is off because its pr base adds a commit of its own.
+	unsRepo := uns + "-" + student1
+	if _, err := runCLI(ctx, "assign", "-r", rosterInd, "-p", "-a", uns); err == nil || !strings.Contains(err.Error(), "not fully squashed") {
+		t.Errorf("assign from an unsquashed template should abort, got: %v", err)
+	}
+	if _, ok, err := client.GetRepo(ctx, org, unsRepo); err != nil {
+		t.Fatalf("checking for a stray repo: %v", err)
+	} else if ok {
+		t.Errorf("an aborted run must leave no repo behind, but %s/%s exists", org, unsRepo)
+	}
+	mustRunCLI(t, ctx, "assign", "-r", rosterInd, "-p", "-a", "-U", uns)
+	assertBranch(t, ctx, client, org, unsRepo, "part2", true)
+	assertSingleCommitBranches(t, ctx, client, org, unsRepo)
+
 	// 7. drop: mark student1 as dropped with own, which keeps read on the
 	// individual repo and removes them from the group one. An org owner holds
 	// admin, which --revoke refuses to touch, so assert the refusal instead.
@@ -580,8 +598,9 @@ func seedCommit(t *testing.T, rc *api.RESTClient, org, name, branch, file string
 }
 
 // writeConfig writes the course config the run needs: the org plus one
-// individual and one group assignment, each pointing at the seeded source.
-func writeConfig(t *testing.T, path, org, indName, grpName string) {
+// individual and one group assignment, each cloning its own built template, and
+// one individual assignment cloning the unsquashed source directly.
+func writeConfig(t *testing.T, path, org, indName, grpName, unsName, srcName string) {
 	t.Helper()
 	// Each assignment names the template repo assign clones: the <name>-template
 	// repo built by the template command (a bare name, resolved to this org).
@@ -596,7 +615,10 @@ assignments:
     type: group
     template: %[3]s-template
     feedback: pr
-`, org, indName, grpName)
+  %[4]s:
+    type: individual
+    template: %[5]s
+`, org, indName, grpName, unsName, srcName)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("writing config %s: %v", path, err)
 	}
@@ -714,16 +736,21 @@ func assertTemplate(t *testing.T, ctx context.Context, client gh.Client, org, de
 	if !r.Private {
 		t.Errorf("%s/%s should be private", org, derived)
 	}
-	branches, err := client.ListBranchesWithCommitCount(ctx, org, derived)
+	assertSingleCommitBranches(t, ctx, client, org, derived)
+}
+
+func assertSingleCommitBranches(t *testing.T, ctx context.Context, client gh.Client, org, repo string) {
+	t.Helper()
+	branches, err := client.ListBranchesWithCommitCount(ctx, org, repo)
 	if err != nil {
-		t.Fatalf("listing branches of %s: %v", derived, err)
+		t.Fatalf("listing branches of %s: %v", repo, err)
 	}
 	if len(branches) == 0 {
-		t.Fatalf("%s/%s has no branches", org, derived)
+		t.Fatalf("%s/%s has no branches", org, repo)
 	}
 	for _, b := range branches {
 		if b.Commits != 1 {
-			t.Errorf("branch %s of %s has %d commits, want 1 (not squashed)", b.Name, derived, b.Commits)
+			t.Errorf("branch %s of %s has %d commits, want 1 (not squashed)", b.Name, repo, b.Commits)
 		}
 	}
 }
