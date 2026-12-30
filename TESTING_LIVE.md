@@ -103,10 +103,10 @@ still runs with the one member.
 
 **Set `GH_CLS_STUDENT1` to a throwaway account, not your own login.** As org owner
 you are an admin on every repo, and `freeze` skips admins (see *The freeze caveat*
-above), so it would never downgrade you. Unlike the manual run, where this just
-reports `0` changes, the automated test still enrolls you as a direct
-collaborator and then asserts the write→read transition, so the freeze assertion
-would **fail**.
+above), so it would never downgrade you. The run still passes with your own login,
+but it skips the write→read and read→write checks of `freeze` and `thaw`, and
+asserts only that `audit --revoke` refuses to touch an admin. The log says so
+wherever it happens.
 
 For the *collaborator* freeze assertions to run, `GH_CLS_STUDENT1` must also be an
 *accepted* org member. If it is set but only a pending invite, the run instead
