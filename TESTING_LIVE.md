@@ -170,7 +170,9 @@ Run each step **with `--dry-run` first**, then for real.
    command fails telling you to set it. Re-run without `-F` → it should error that
    `hw1-template` already exists; with `-F` → it recreates it. Add a second branch
    to `hw1-src` and re-run with `-F --all-branches` → `hw1-template` has both
-   branches, each a single commit.
+   branches, each a single commit. Re-run with `-F --staff-read` → the `staff` team
+   has **Read** on `hw1-template` (Settings → Collaborators and teams) and no
+   access to `hw1-src`.
 
 4. **Add the assignment to the config** so `assign` can resolve it (`assign`
    errors with *"assignment not found in config"* otherwise). Its `template` is the

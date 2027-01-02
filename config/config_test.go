@@ -52,6 +52,23 @@ func TestLoad(t *testing.T) {
 		}
 	})
 
+	t.Run("staff_read_templates defaults to off and can be turned on", func(t *testing.T) {
+		const base = "org: x\nstaff_team: staff\n"
+		for body, want := range map[string]bool{
+			base:                                   false,
+			base + "staff_read_templates: false\n": false,
+			base + "staff_read_templates: true\n":  true,
+		} {
+			c, err := Load(write(t, body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.StaffReadTemplates != want {
+				t.Errorf("StaffReadTemplates = %v, want %v for:\n%s", c.StaffReadTemplates, want, body)
+			}
+		}
+	})
+
 	t.Run("missing org is rejected", func(t *testing.T) {
 		_, err := Load(write(t, "staff_team: staff\n"))
 		if err == nil || !strings.Contains(err.Error(), "org") {

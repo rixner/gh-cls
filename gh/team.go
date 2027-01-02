@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 )
 
 // Team is the subset of a team's fields the tool needs: its ID, required to name
@@ -42,6 +43,25 @@ func (c *restClient) AddTeamRepo(ctx context.Context, org, teamSlug, owner, repo
 		url.PathEscape(org), url.PathEscape(teamSlug), url.PathEscape(owner), url.PathEscape(repo))
 	_, err := c.doAccess(ctx, "PUT", path, map[string]any{"permission": permission}, nil)
 	return err
+}
+
+// repoTeam is the subset of a repository's team grant the tool reads.
+type repoTeam struct {
+	Slug       string `json:"slug"`
+	Permission string `json:"permission"`
+}
+
+// TeamRepoPermission returns the permission a team holds on a repository, or ""
+// when it has no access.
+func (c *restClient) TeamRepoPermission(ctx context.Context, owner, repo, teamSlug string) (string, error) {
+	team, _, err := selectPaged(ctx, c, func(page int) string {
+		return fmt.Sprintf("repos/%s/%s/teams?per_page=%d&page=%d",
+			url.PathEscape(owner), url.PathEscape(repo), pageSize, page)
+	}, func(t repoTeam) bool { return strings.EqualFold(t.Slug, teamSlug) })
+	if err != nil {
+		return "", err
+	}
+	return team.Permission, nil
 }
 
 // teamMember is the subset of a team member the tool reads: the login.

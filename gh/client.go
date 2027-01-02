@@ -48,6 +48,9 @@ type Client interface {
 	CreateTeam(ctx context.Context, org, name string) (*Team, error)
 	// AddTeamRepo grants a team the given permission on a repository.
 	AddTeamRepo(ctx context.Context, org, teamSlug, owner, repo, permission string) error
+	// TeamRepoPermission returns the permission a team holds on a repository, or
+	// "" when it has no access.
+	TeamRepoPermission(ctx context.Context, owner, repo, teamSlug string) (string, error)
 	// ListTeamMembers returns the logins of a team's current members.
 	ListTeamMembers(ctx context.Context, org, slug string) ([]string, error)
 	// AddTeamMembership adds or invites a user to a team as a member, returning

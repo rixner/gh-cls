@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -509,5 +511,134 @@ func TestTemplateDryRunAllBranches(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "every branch of "+branchSrc) {
 		t.Errorf("dry-run should say every branch is copied: %s", buf.String())
+	}
+}
+
+// withStaffTeam scripts the team calls on a template fake: whether the staff team
+// exists, what the grant answers, and the permission read back afterward. It
+// returns the grants made, as "org/team owner/repo permission".
+func withStaffTeam(o *templateOpts, fk *ghtest.Fake, exists bool, grantErr error, readBack string) *[]string {
+	var grants []string
+	fk.GetTeamFunc = func(context.Context, string, string) (*gh.Team, bool, error) {
+		return &gh.Team{ID: 1}, exists, nil
+	}
+	fk.AddTeamRepoFunc = func(_ context.Context, org, team, owner, repo, permission string) error {
+		grants = append(grants, org+"/"+team+" "+owner+"/"+repo+" "+permission)
+		return grantErr
+	}
+	fk.TeamRepoPermissionFunc = func(context.Context, string, string, string) (string, error) {
+		return readBack, nil
+	}
+	o.g.staffTeam = "staff"
+	o.staffRead = true
+	o.newClient = func(context.Context) (templateClient, error) { return fk, nil }
+	return &grants
+}
+
+func TestTemplateStaffRead(t *testing.T) {
+	state := &fakeTemplateState{role: "admin", repos: withSource()}
+	o := newTemplateOpts(t, state, branchSrc, false, false)
+	grants := withStaffTeam(o, state.fake(), true, nil, "pull")
+
+	var buf bytes.Buffer
+	if err := o.run(context.Background(), &buf, "hw1-template"); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly one grant: the template, and never the source.
+	if want := "cs101-spring26/staff " + branchDst + " pull"; len(*grants) != 1 || (*grants)[0] != want {
+		t.Errorf("grants = %v, want only %q", *grants, want)
+	}
+	if !strings.Contains(buf.String(), `Staff team "staff" has read access`) {
+		t.Errorf("output should report the grant: %s", buf.String())
+	}
+}
+
+func TestTemplateStaffReadRollsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		grantErr error
+		readBack string
+		want     string
+	}{
+		{"grant fails", errors.New("boom"), "", "boom"},
+		{"grant does not take", nil, "", "did not take effect"},
+		{"grant is not read", nil, "push", "did not take effect"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &fakeTemplateState{role: "admin", repos: withSource()}
+			o := newTemplateOpts(t, state, branchSrc, false, false)
+			withStaffTeam(o, state.fake(), true, tc.grantErr, tc.readBack)
+
+			err := o.run(context.Background(), &bytes.Buffer{}, "hw1-template")
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "rolled back") {
+				t.Fatalf("want a rolled-back %q failure, got %v", tc.want, err)
+			}
+			if !contains(state.deleted, branchDst) {
+				t.Errorf("the template should be rolled back, deleted = %v", state.deleted)
+			}
+		})
+	}
+}
+
+func TestTemplateStaffReadPreconditions(t *testing.T) {
+	// Each must fail before --force deletes the existing template, or the source
+	// is marked.
+	for _, tc := range []struct{ name, dst, want string }{
+		{"missing team", "hw1-template", "gh cls setup"},
+		{"another org", "other-org/hw1-template", "--staff-read=false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repos := withSource()
+			repos[branchSrc].IsTemplate = false
+			repos[branchDst] = &gh.Repo{Name: "hw1-template"}
+			repos["other-org/hw1-template"] = &gh.Repo{Name: "hw1-template"}
+			state := &fakeTemplateState{role: "admin", repos: repos}
+			o := newTemplateOpts(t, state, branchSrc, true /*force*/, false)
+			o.markSource = true
+			withStaffTeam(o, state.fake(), false, nil, "")
+
+			err := o.run(context.Background(), &bytes.Buffer{}, tc.dst)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want an error mentioning %q, got %v", tc.want, err)
+			}
+			if len(state.deleted)+len(state.generated)+len(state.templated) != 0 {
+				t.Errorf("nothing may change: deleted %v, generated %v, marked %v", state.deleted, state.generated, state.templated)
+			}
+		})
+	}
+}
+
+func TestTemplateStaffReadPrecedence(t *testing.T) {
+	// Through the root command, so the config is really loaded and the flag really
+	// parsed. A dry run describes the grant without contacting GitHub.
+	for _, tc := range []struct {
+		name, config, flag string
+		want               bool
+	}{
+		{"off by default", "", "", false},
+		{"flag alone", "", "--staff-read", true},
+		{"config alone", "staff_read_templates: true\n", "", true},
+		{"flag overrides config", "staff_read_templates: true\n", "--staff-read=false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yml")
+			if err := os.WriteFile(path, []byte("org: cs101-spring26\nstaff_team: staff\n"+tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"template", "hw1-template", "-S", branchSrc, "-n", "-c", path}
+			if tc.flag != "" {
+				args = append(args, tc.flag)
+			}
+			root := NewRootCmd()
+			var buf bytes.Buffer
+			root.SetOut(&buf)
+			root.SetArgs(args)
+			if err := root.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(buf.String(), `give staff team "staff" read access to `+branchDst); got != tc.want {
+				t.Errorf("staff grant planned = %v, want %v:\n%s", got, tc.want, buf.String())
+			}
+		})
 	}
 }

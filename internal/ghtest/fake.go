@@ -37,6 +37,7 @@ type Fake struct {
 	GetTeamFunc                       func(ctx context.Context, org, slug string) (*gh.Team, bool, error)
 	CreateTeamFunc                    func(ctx context.Context, org, name string) (*gh.Team, error)
 	AddTeamRepoFunc                   func(ctx context.Context, org, teamSlug, owner, repo, permission string) error
+	TeamRepoPermissionFunc            func(ctx context.Context, owner, repo, teamSlug string) (string, error)
 	ListTeamMembersFunc               func(ctx context.Context, org, slug string) ([]string, error)
 	AddTeamMembershipFunc             func(ctx context.Context, org, slug, username string) (string, error)
 	RemoveTeamMembershipFunc          func(ctx context.Context, org, slug, username string) error
@@ -209,6 +210,14 @@ func (f *Fake) AddTeamRepo(ctx context.Context, org, teamSlug, owner, repo, perm
 		missing("AddTeamRepo")
 	}
 	return f.AddTeamRepoFunc(ctx, org, teamSlug, owner, repo, permission)
+}
+
+func (f *Fake) TeamRepoPermission(ctx context.Context, owner, repo, teamSlug string) (string, error) {
+	f.record("TeamRepoPermission")
+	if f.TeamRepoPermissionFunc == nil {
+		missing("TeamRepoPermission")
+	}
+	return f.TeamRepoPermissionFunc(ctx, owner, repo, teamSlug)
 }
 
 func (f *Fake) ListTeamMembers(ctx context.Context, org, slug string) ([]string, error) {

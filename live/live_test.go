@@ -139,6 +139,13 @@ func TestLive(t *testing.T) {
 	mustRunCLI(t, ctx, "template", name+"-template", "-S", org+"/"+srcName, "-F")
 	assertTemplate(t, ctx, client, org, name+"-template")
 
+	// 2a. template --staff-read: without it staff have no access, with it they can
+	// read.
+	assertStaffPermission(t, ctx, client, org, name+"-template", "")
+	mustRunCLI(t, ctx, "template", name+"-template", "-S", org+"/"+srcName, "-F", "--staff-read")
+	assertTemplate(t, ctx, client, org, name+"-template")
+	assertStaffPermission(t, ctx, client, org, name+"-template", "pull")
+
 	// 2b. template --all-branches: every source branch arrives, squashed.
 	seedBranch(t, ctx, client, rc, org, srcName, "part2")
 	mustRunCLI(t, ctx, "template", name+"-template", "-S", org+"/"+srcName, "-F", "--all-branches")
@@ -737,6 +744,17 @@ func assertTemplate(t *testing.T, ctx context.Context, client gh.Client, org, de
 		t.Errorf("%s/%s should be private", org, derived)
 	}
 	assertSingleCommitBranches(t, ctx, client, org, derived)
+}
+
+func assertStaffPermission(t *testing.T, ctx context.Context, client gh.Client, org, repo, want string) {
+	t.Helper()
+	got, err := client.TeamRepoPermission(ctx, org, repo, "staff")
+	if err != nil {
+		t.Fatalf("reading staff access to %s/%s: %v", org, repo, err)
+	}
+	if got != want {
+		t.Errorf("staff permission on %s/%s = %q, want %q", org, repo, got, want)
+	}
 }
 
 func assertSingleCommitBranches(t *testing.T, ctx context.Context, client gh.Client, org, repo string) {

@@ -20,6 +20,9 @@ type templateClient interface {
 	BranchExists(ctx context.Context, owner, repo, branch string) (bool, error)
 	ListBranchesWithCommitCount(ctx context.Context, owner, repo string) ([]gh.BranchCount, error)
 	DeleteRepo(ctx context.Context, org, name string) error
+	GetTeam(ctx context.Context, org, slug string) (*gh.Team, bool, error)
+	AddTeamRepo(ctx context.Context, org, teamSlug, owner, repo, permission string) error
+	TeamRepoPermission(ctx context.Context, owner, repo, teamSlug string) (string, error)
 }
 
 // templateOpts carries the resolved flags and dependencies for `gh cls template`.
@@ -28,6 +31,7 @@ type templateOpts struct {
 	source      string
 	allBranches bool
 	markSource  bool
+	staffRead   bool
 	force       bool
 	dryRun      bool
 	newClient   func(context.Context) (templateClient, error)
@@ -53,6 +57,11 @@ which copies every branch, each as its own single commit. The branches of a
 generated repo have unrelated histories, so they cannot be merged into one
 another. Pass -a to assign as well, or student repos get only the default branch.
 
+Only organization owners can see <repo> unless --staff-read, or
+staff_read_templates: true in the config, gives the staff team read access to
+it. The flag overrides the config, so --staff-read=false keeps one template from
+the staff. The source's access is never changed.
+
 This is an optional helper: assign clones whatever template an assignment names,
 so any existing template repository works just as well. Generation runs purely
 against the GitHub API: no local clone, no git binary, no separate credentials.`,
@@ -60,6 +69,9 @@ against the GitHub API: no local clone, no git binary, no separate credentials.`
 			"  gh cls template hw1-template --source cs101-staff/hw1-dev --all-branches",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !cmd.Flags().Changed("staff-read") {
+				o.staffRead = g.cfg.StaffReadTemplates
+			}
 			return o.run(cmd.Context(), cmd.OutOrStdout(), args[0])
 		},
 	}
@@ -67,6 +79,7 @@ against the GitHub API: no local clone, no git binary, no separate credentials.`
 	f.StringVarP(&o.source, "source", "S", "", "source repo to squash (owner/name, required)")
 	f.BoolVarP(&o.allBranches, "all-branches", "a", false, "include all source branches (default: default branch only)")
 	f.BoolVar(&o.markSource, "mark-source", false, "mark the source a template repository if it is not already")
+	f.BoolVar(&o.staffRead, "staff-read", false, "give the staff team read access to <repo> (default: the config's staff_read_templates)")
 	f.BoolVarP(&o.force, "force", "F", false, "overwrite <repo> if it already exists")
 	f.BoolVarP(&o.dryRun, "dry-run", "n", false, "describe what would be created without doing it")
 	_ = cmd.MarkFlagRequired("source")
@@ -95,6 +108,11 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 		return fmt.Errorf("destination %s is the same repository as --source %s; template would delete the source before rebuilding from it; pass a different repo name (the template is a separate repository generated from the source)", dst, source)
 	}
 
+	// A team can only be granted repositories its own org owns.
+	if o.staffRead && !strings.EqualFold(dstOwner, o.g.org) {
+		return fmt.Errorf("cannot give staff team %q read access to %s: the team belongs to %s and can only be granted repositories there; pass --staff-read=false to create the template without staff access", o.g.staffTeam, dst, o.g.org)
+	}
+
 	if o.dryRun {
 		fmt.Fprintf(out, "DRY RUN: no changes will be made\n\n")
 		fmt.Fprintf(out, "Would create %s from %s:\n", dst, source)
@@ -110,6 +128,9 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 			fmt.Fprintf(out, "  - generate a private %s from %s as a single commit (no source history)\n", dst, source)
 		}
 		fmt.Fprintf(out, "  - mark %s a template repository\n", dst)
+		if o.staffRead {
+			fmt.Fprintf(out, "  - give staff team %q read access to %s\n", o.g.staffTeam, dst)
+		}
 		return nil
 	}
 
@@ -119,6 +140,16 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 	}
 	if err := requireOwner(ctx, client, dstOwner); err != nil {
 		return err
+	}
+
+	// The grant comes last, so a missing team must be caught before anything is
+	// created or, with --force, deleted.
+	if o.staffRead {
+		if _, exists, err := client.GetTeam(ctx, dstOwner, o.g.staffTeam); err != nil {
+			return fmt.Errorf("checking staff team %q: %w", o.g.staffTeam, err)
+		} else if !exists {
+			return fmt.Errorf("staff team %q not found in %s; run `gh cls setup` to create it", o.g.staffTeam, dstOwner)
+		}
 	}
 
 	// Verify the source exists before anything destructive: with --force the
@@ -203,9 +234,12 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 
 	if o.allBranches {
 		fmt.Fprintf(out, "Created %s: %d branch(es) generated from %s, a single commit each (%s), marked a template repository.\n", dst, len(branches), source, strings.Join(branches, ", "))
-		return nil
+	} else {
+		fmt.Fprintf(out, "Created %s: single commit generated from %s, marked a template repository.\n", dst, source)
 	}
-	fmt.Fprintf(out, "Created %s: single commit generated from %s, marked a template repository.\n", dst, source)
+	if o.staffRead {
+		fmt.Fprintf(out, "Staff team %q has read access.\n", o.g.staffTeam)
+	}
 	return nil
 }
 
@@ -214,7 +248,8 @@ func (o *templateOpts) run(ctx context.Context, out io.Writer, repoArg string) e
 // assign depends on: it generates student repos from this template, which only
 // works if the template has content and is itself marked a template repository.
 // branches names the source branches the repo must carry beyond a populated
-// default branch; it is empty unless --all-branches was given.
+// default branch; it is empty unless --all-branches was given. Staff access, if
+// wanted, is granted last, so staff are never given a template that failed a check.
 func (o *templateOpts) finishTemplate(ctx context.Context, client templateClient, owner, name string, branches []string) error {
 	// Generation is asynchronous: wait until the repo's default branch lands so
 	// the template is not marked usable while still empty.
@@ -241,6 +276,26 @@ func (o *templateOpts) finishTemplate(ctx context.Context, client templateClient
 	}
 	if !repo.IsTemplate {
 		return fmt.Errorf("%s/%s was not marked a template repository (the change did not take effect)", owner, name)
+	}
+	if o.staffRead {
+		return o.grantStaffRead(ctx, client, owner, name)
+	}
+	return nil
+}
+
+// grantStaffRead gives the staff team read access to owner/name and confirms the
+// team holds it.
+func (o *templateOpts) grantStaffRead(ctx context.Context, client templateClient, owner, name string) error {
+	team := o.g.staffTeam
+	if err := client.AddTeamRepo(ctx, owner, team, owner, name, "pull"); err != nil {
+		return fmt.Errorf("granting staff team %q read on %s/%s: %w", team, owner, name, err)
+	}
+	perm, err := client.TeamRepoPermission(ctx, owner, name, team)
+	if err != nil {
+		return fmt.Errorf("verifying staff team %q access to %s/%s: %w", team, owner, name, err)
+	}
+	if perm != "pull" {
+		return fmt.Errorf("staff team %q has permission %q on %s/%s after being granted read, want \"pull\" (the change did not take effect)", team, perm, owner, name)
 	}
 	return nil
 }

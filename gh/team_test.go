@@ -70,6 +70,38 @@ func TestAddTeamRepo(t *testing.T) {
 	}
 }
 
+func TestTeamRepoPermission(t *testing.T) {
+	const body = `[{"slug":"graders","permission":"push"},{"slug":"staff","permission":"pull"}]`
+	for _, tc := range []struct{ team, want string }{
+		{"staff", "pull"},
+		{"Staff", "pull"}, // slugs are case-insensitive
+		{"ghost", ""},
+	} {
+		f := &fakeRequester{steps: []step{{resp: okResp(body)}}}
+		var waits int
+		c := newTestClient(f, &waits)
+		got, err := c.TeamRepoPermission(context.Background(), "org", "hw1-template", tc.team)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("permission of %q = %q, want %q", tc.team, got, tc.want)
+		}
+		if f.methods[0] != "GET" || f.paths[0] != "repos/org/hw1-template/teams?per_page=100&page=1" {
+			t.Errorf("request = %s %s", f.methods[0], f.paths[0])
+		}
+	}
+
+	t.Run("an API failure is not reported as no access", func(t *testing.T) {
+		f := &fakeRequester{steps: []step{{err: httpErr(404, nil)}}}
+		var waits int
+		c := newTestClient(f, &waits)
+		if _, err := c.TeamRepoPermission(context.Background(), "org", "gone", "staff"); err == nil {
+			t.Error("want an error")
+		}
+	})
+}
+
 func TestListTeamMembers(t *testing.T) {
 	// A full first page forces a second request; a short second page ends paging.
 	page1 := "["

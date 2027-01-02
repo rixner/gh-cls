@@ -101,6 +101,12 @@ configured `org`; qualify it with an owner (`other-org/base`) to clone a templat
 from another org. Build one with `gh cls template` (below), or point at any
 existing GitHub *template repository*. `gh cls template` is not required.
 
+`staff_read_templates` is an optional course-wide setting, next to `staff_team`,
+that defaults to false. Set it to true and `gh cls template` gives the staff team
+read access to every template it creates; otherwise only organization owners can
+see them. `--staff-read` overrides it for one run, in either direction:
+`--staff-read=false` keeps one template (an unreleased exam, say) from the staff.
+
 `public` and `branch_protection` are optional and default to false. They set for
 an assignment what `-p/--public` and `-b/--branch-protection` set for one run, so
 an assignment that is always public, or always protected, is better stated once in
@@ -324,6 +330,11 @@ gh cls archive --all
   arrived. Pass `-a` to `assign` too, or student repos get only the default
   branch. GitHub gives the branches of a generated repo unrelated histories, so
   they cannot be merged into one another or compared in a pull request.
+  `--staff-read`, or `staff_read_templates: true` in the config, gives the staff
+  team read access to `<repo>`, never to the source. The team must already exist,
+  and `<repo>` must be in the configured org. Access is set only when a template
+  is created: changing the setting does not affect existing templates, and `-F`
+  replaces the repo, so the new one gets whatever access that run asks for.
 - **assign** runs preflight checks (type/inputs; the assignment's template repo
   exists and is a template repository; all-branches single-commit; roster/groups
   consistency; every roster username is a real GitHub account; no student or

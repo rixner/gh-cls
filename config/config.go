@@ -48,8 +48,11 @@ type Config struct {
 	// front means a TA added later inherits access to every already-created
 	// assignment, which is impossible if the team did not exist when the repos
 	// were made.
-	StaffTeam   string                `yaml:"staff_team"`
-	Assignments map[string]Assignment `yaml:"assignments"`
+	StaffTeam string `yaml:"staff_team"`
+	// StaffReadTemplates makes the template command give the staff team read
+	// access to each template it creates, unless --staff-read says otherwise.
+	StaffReadTemplates bool                  `yaml:"staff_read_templates,omitempty"`
+	Assignments        map[string]Assignment `yaml:"assignments"`
 }
 
 // Validate rejects a config that lacks the required org or staff_team, or that
